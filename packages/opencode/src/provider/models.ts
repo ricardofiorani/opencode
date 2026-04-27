@@ -21,6 +21,125 @@ const filepath = path.join(
 )
 const ttl = 5 * 60 * 1000
 
+/**
+ * Checks if LM Studio provider is allowed based on enabled_providers/disabled_providers config.
+ */
+function isLmStudioAllowed(config: any): boolean {
+  const disabledProviders = Array.isArray(config.disabled_providers) ? new Set(config.disabled_providers) : null
+  const enabledProviders = Array.isArray(config.enabled_providers) ? new Set(config.enabled_providers) : null
+
+  // If only specific providers are enabled, LM Studio must be in that list
+  if (enabledProviders && !enabledProviders.has("lmstudio")) {
+    return false
+  }
+
+  // If LM Studio is explicitly disabled, don't allow it
+  if (disabledProviders?.has("lmstudio")) {
+    return false
+  }
+
+  return true
+}
+
+/**
+ * Checks if a custom loader exists for the given provider in the custom(dep) registry.
+ */
+function hasCustomLoaderForProvider(customRegistry: Record<string, any>, providerId: string): boolean {
+  // Check if there's a custom loader registered for this provider
+  const keys = Object.keys(customRegistry)
+  return keys.some((key) => {
+    const value = customRegistry[key]
+    if (typeof value !== "object" || !value) return false
+    // Look for discoverModels property which indicates dynamic discovery capability
+    return typeof value.discoverModels === "function"
+  })
+}
+
+/**
+ * Fetches models from an OpenAI-compatible API endpoint.
+ * Uses Bun.fetch for reliability in bundled binary context.
+ */
+export async function fetchOpenAICompatibleModels(
+  baseUrl: string,
+  apiKey?: string,
+): Promise<Record<string, Model>> {
+  try {
+    const url = `${baseUrl}/v1/models`
+    const headers: Record<string, string> = {
+      "User-Agent": Installation.USER_AGENT,
+    }
+
+    if (apiKey) {
+      headers["Authorization"] = `Bearer ${apiKey}`
+    }
+
+    const response = await Bun.fetch(url, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(10000),
+    })
+
+    if (!response.ok) {
+      log.warn(`Failed to fetch models from ${url}: ${response.status} ${response.statusText}`)
+      return {}
+    }
+
+    const data = await response.json()
+
+    // Handle both OpenAI-compatible format and custom format
+    let models: Array<{ id?: string; name?: string }>
+    if (Array.isArray(data.data)) {
+      models = data.data
+    } else if (data.models && Array.isArray(data.models)) {
+      models = data.models
+    } else {
+      log.warn(`Unexpected response format from ${url}:`, { data: JSON.stringify(data, null, 2) })
+      return {}
+    }
+
+    const result: Record<string, Model> = {}
+    for (const model of models) {
+      const id = model.id ?? model.name ?? `unknown-${Math.random().toString(36).slice(2, 8)}`
+      // Normalize name to use the id if available
+      const displayName = model.name ?? id
+      result[id] = {
+        id: ModelID.make(id),
+        name: displayName,
+        family: "",
+        release_date: "",
+        attachment: false,
+        reasoning: false,
+        temperature: true,
+        tool_call: true,
+        interleaved: false,
+        cost: {
+          input: 0,
+          output: 0,
+          cache_read: 0,
+          cache_write: 0,
+        },
+        limit: {
+          context: 128_000,
+          output: 4_096,
+        },
+        modalities: {
+          input: ["text"],
+          output: ["text"],
+        },
+        experimental: undefined,
+        status: "active",
+        provider: undefined,
+      }
+    }
+
+    log.info(`Fetched ${Object.keys(result).length} models from ${baseUrl}`)
+    return result
+  } catch (e) {
+    log.warn(`Failed to fetch OpenAI-compatible models from ${baseUrl}:`, { error: e })
+    return {}
+  }
+}
+
 const Cost = Schema.Struct({
   input: Schema.Number,
   output: Schema.Number,
@@ -143,7 +262,32 @@ export const Data = lazy(async () => {
   })
 })
 
-export async function get() {
+export async function get(
+  options?: {
+    config?: any
+    customRegistry?: Record<string, any>
+  },
+): Promise<Record<string, Provider>> {
+  const { config, customRegistry } = options ?? {}
+
+  // Check if LM Studio should be dynamically loaded
+  if (config && isLmStudioAllowed(config)) {
+    try {
+      const lmstudioModels = await fetchOpenAICompatibleModels(
+        "http://127.0.0.1:1234",
+        undefined,
+      )
+
+      // If we successfully fetched models, replace snapshot with actual LM Studio models
+      if (Object.keys(lmstudioModels).length > 0) {
+        log.info("LM Studio dynamic model injection successful", { count: Object.keys(lmstudioModels).length })
+        return lmstudioModels as Record<string, Provider>
+      }
+    } catch (e) {
+      log.warn("Failed to inject LM Studio models dynamically", { error: e })
+    }
+  }
+
   const result = await Data()
   return result as Record<string, Provider>
 }

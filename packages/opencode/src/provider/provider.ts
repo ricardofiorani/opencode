@@ -528,6 +528,127 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           },
         },
       }),
+    lmstudio: Effect.fnUntraced(function* (input: Info) {
+      const dep = {
+        auth: (id: string) => auth.get(id).pipe(Effect.orDie),
+        config: () => config.get(),
+        env: () => env.all(),
+        get: (key: string) => env.get(key),
+      }
+
+      const providerConfig = config.get().pipe(Effect.orDie)
+      const baseURL =
+        input.options?.baseURL ??
+          providerConfig?.options?.baseURL ??
+          dep.env().then((e) => e["LMSTUDIO_BASE_URL"] ?? undefined)
+
+      // Resolve API key with precedence: config file > env var > stored auth
+      const apiKey = yield* Effect.gen(function* () {
+        const configFileKey = providerConfig?.options?.apiKey
+        if (configFileKey) return configFileKey
+        const envApiKey = dep.env().then((e) => e["LMSTUDIO_API_KEY"])
+        if (envApiKey && envApiKey !== undefined) return envApiKey
+        const storedAuth = yield* auth.get("lmstudio")
+        if (storedAuth?.type === "api") return storedAuth.key
+        return undefined
+      })
+
+      // Only autoload if we have a valid API key or baseURL is configured
+      if (!apiKey && !baseURL) {
+        log.info("LM Studio provider not autoloading: no apiKey and no baseURL configured")
+        return { autoload: false }
+      }
+
+      const discoverModels = async (): Promise<Record<string, Model>> => {
+        try {
+          if (!apiKey && !baseURL) {
+            log.info("LM Studio model discovery skipped: no credentials or baseURL")
+            return {}
+          }
+
+          const headers: Record<string, string> = {
+            "User-Agent": `opencode/${InstallationVersion} (${os.platform()} ${os.release()}; ${os.arch()})`,
+          }
+
+          if (apiKey) {
+            headers["Authorization"] = `Bearer ${apiKey}`
+          }
+
+          const url = `${baseURL || "http://127.0.0.1:1234"}/v1/models`
+          log.info("LM Studio model discovery starting", { baseURL, hasApiKey: !!apiKey })
+
+          const response = await Bun.fetch(url, {
+            method: "GET",
+            headers,
+            signal: AbortSignal.timeout(10000),
+          })
+
+          if (!response.ok) {
+            log.warn(`LM Studio model discovery failed with status ${response.status}: ${response.statusText}`)
+            return {}
+          }
+
+          const data = await response.json()
+
+          // Handle both OpenAI-compatible format and custom format
+          let models: Array<{ id?: string; name?: string }>
+          if (Array.isArray(data.data)) {
+            models = data.data
+          } else if (data.models && Array.isArray(data.models)) {
+            models = data.models
+          } else {
+            log.warn(`Unexpected response format from LM Studio:`, { data: JSON.stringify(data, null, 2) })
+            return {}
+          }
+
+          const result: Record<string, Model> = {}
+          for (const model of models) {
+            const id = model.id ?? model.name ?? `lmstudio-${Math.random().toString(36).slice(2, 8)}`
+            const displayName = model.name ?? id
+            result[id] = {
+              id: ModelID.make(id),
+              name: displayName,
+              family: "",
+              release_date: "",
+              attachment: false,
+              reasoning: false,
+              temperature: true,
+              tool_call: true,
+              interleaved: false,
+              cost: {
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+              },
+              limit: {
+                context: 128_000,
+                output: 4_096,
+              },
+              modalities: {
+                input: ["text"],
+                output: ["text"],
+              },
+              experimental: undefined,
+              status: "active",
+              provider: undefined,
+            }
+          }
+
+          log.info(`LM Studio model discovery complete`, { count: Object.keys(result).length, models: Object.keys(result) })
+          return result
+        } catch (e) {
+          log.warn("LM Studio model discovery failed", { error: e })
+          return {}
+        }
+      }
+
+      return {
+        autoload: !!apiKey || !!baseURL,
+        options: apiKey ? { apiKey, baseURL } : { baseURL },
+        discoverModels,
+      }
+    }),
     gitlab: Effect.fnUntraced(function* (input: Info) {
       const {
         VERSION: GITLAB_PROVIDER_VERSION,
